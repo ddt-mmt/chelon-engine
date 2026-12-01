@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""
+Chelon DC AIOps - MCP Server v2.2.0
+Data Center CBN BRIN Cibinong
+Tools: get_all_predictions, get_host_detail, search_aiops_knowledge, get_engine_status, get_correlation_analysis
+"""
+
+import json
+import os
+import sys
+import time
+import urllib.request
+import urllib.error
+from typing import Optional, List, Dict, Any
+
+# MCP 2.0 API
+from mcp.server import MCPServer
+
+CHELON_API = os.environ.get("CHELON_API_URL", "http://chelon-engine:8000")
+QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333")
+QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "dc_aiops_knowledge")
+EMBED_URL = os.environ.get("EMBED_URL", "http://embeddings:80/v1/embeddings")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "BAAI/bge-base-en-v1.5")
+ZABBIX_URL = os.environ.get("ZABBIX_URL", "http://10.28.1.110/zabbix/api_jsonrpc.php")
+ZABBIX_TOKEN = os.environ.get("ZABBIX_TOKEN", "")
+
+app = MCPServer("chelon-dc-aiops")
+
+# ── Helper HTTP utils ──────────────────────────────────────────────────────────
+
+def _http_get(url: str, headers: Optional[dict] = None) -> dict:
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+def _http_post(url: str, data: dict, headers: Optional[dict] = None) -> dict:
+    body = json.dumps(data).encode()
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+def _get_qdrant_key() -> str:
+    key_path = os.path.join(os.path.dirname(__file__), "qdrant.key")
+    if os.path.exists(key_path):
+        with open(key_path) as f:
+            return f.read().strip()
+    return os.environ.get("QDRANT_API_KEY", "")
+
+def _severity_label(sev: str) -> str:
+    mapping = {"critical": "🔴 KRITIS", "warning": "🟡 PERINGATAN", "normal": "🟢 NORMAL", "unknown": "⚪ UNKNOWN"}
+    return mapping.get(str(sev).lower(), f"⚪ {sev}")
+
+def _fmt_ttf(hours) -> str:
+    if hours is None:
+        return "N/A"
+    try:
+        h = float(hours)
+        if h >= 9999:
+            return "Aman (>7 hari)"
+        days = int(h // 24)
+        rem = int(h % 24)
+        if days > 0:
+            return f"~{days} hari {rem} jam"
+        return f"~{int(h)} jam"
+    except Exception:
+        return str(hours)
+
+# ── Tool 1: get_all_predictions ───────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Ambil prediksi dan status seluruh perangkat DC dari Chelon V2 Engine. "
+        "Gunakan device_type untuk filter ('pac', 'ups', 'network', 'server') "
+        "dan action_filter untuk filter berdasarkan urgensi ('monitor', 'warning', 'critical'). "
+        "Jawaban berisi ringkasan kondisi tiap perangkat beserta estimasi TTF (Time-To-Failure)."
+    )
+)
+def get_all_predictions(
+    device_type: Optional[str] = None,
+    action_filter: Optional[str] = None
+) -> str:
+    data = _http_get(f"{CHELON_API}/predictions/all")
+    if "error" in data:
+        return f"❌ Gagal mengambil prediksi dari Chelon Engine: {data['error']}"
+
+    results = data if isinstance(data, list) else data.get("predictions", data.get("results", []))
+    if not results:
+        return "ℹ️ Tidak ada data prediksi saat ini."
+
+    # Filter device type
+    if device_type:
+        dt = device_type.lower()
+        results = [r for r in results if dt in str(r.get("device_type", "")).lower()
+                   or dt in str(r.get("host", "")).lower()
+                   or dt in str(r.get("hostname", "")).lower()]
+
+    # Filter action
+    if action_filter:
+        af = action_filter.lower()
+        results = [r for r in results if af in str(r.get("action", "")).lower()
+                   or af in str(r.get("severity", "")).lower()]
+
+    if not results:
+        return f"ℹ️ Tidak ada perangkat yang cocok dengan filter: device_type={device_type}, action={action_filter}"
+
+    lines = [f"📊 **Prediksi Chelon V2** — {len(results)} perangkat", ""]
+    for r in results:
+        host = r.get("host") or r.get("hostname") or r.get("name", "?")
+        sev  = _severity_label(r.get("severity") or r.get("status", "unknown"))
+        ttf  = _fmt_ttf(r.get("ttf_hours") or r.get("time_to_failure"))
+        act  = r.get("action") or r.get("recommendation", "")
+        reason = r.get("reason") or r.get("anomaly_reason") or r.get("description", "")
+
+        lines.append(f"**{host}** {sev}")
+        lines.append(f"  ⏱️ TTF: {ttf}")
+        if reason:
+            lines.append(f"  📌 {reason[:120]}")
+        if act and act.lower() not in ("monitor", "normal"):
+            lines.append(f"  ✅ Aksi: {act}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+# ── Tool 2: get_host_detail ───────────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Ambil detail lengkap prediksi dan metrik terkini untuk satu perangkat DC tertentu. "
+        "host_name adalah nama host di Zabbix/Chelon (misal: 'ME_PAC1', 'ME_UPS1', 'SW_CORE1'). "
+        "Mencakup semua sensor aktif, anomali terdeteksi, tren, dan rekomendasi teknis."
+    )
+)
+def get_host_detail(host_name: str) -> str:
+    data = _http_get(f"{CHELON_API}/predictions/host/{host_name}")
+    if "error" in data:
+        return f"❌ Gagal mengambil detail host '{host_name}': {data['error']}"
+    if not data:
+        return f"ℹ️ Tidak ada data untuk host '{host_name}'. Pastikan nama host sesuai Zabbix."
+
+    host = data.get("host") or host_name
+    sev   = _severity_label(data.get("severity", "unknown"))
+    ttf   = _fmt_ttf(data.get("ttf_hours"))
+    act   = data.get("action", "")
+    reason = data.get("reason") or data.get("anomaly_reason", "")
+
+    lines = [f"🔍 **Detail Host: {host}**", f"Status: {sev}", f"⏱️ TTF: {ttf}", ""]
+
+    if reason:
+        lines += [f"📌 **Anomali Terdeteksi:**", f"   {reason}", ""]
+
+    # Sensor readings
+    sensors = data.get("sensors") or data.get("metrics") or {}
+    if sensors:
+        lines.append("📡 **Metrik Sensor Terkini:**")
+        for k, v in sensors.items():
+            if isinstance(v, (int, float)):
+                lines.append(f"   • {k}: {round(v, 2)}")
+            else:
+                lines.append(f"   • {k}: {v}")
+        lines.append("")
+
+    # Trend info
+    trends = data.get("trends") or data.get("trend_info") or {}
+    if trends:
+        lines.append("📈 **Tren:**")
+        for k, v in trends.items():
+            lines.append(f"   • {k}: {v}")
+        lines.append("")
+
+    if act and act.lower() not in ("monitor", "normal"):
+        lines += [f"✅ **Rekomendasi Aksi:** {act}", ""]
+
+    # Additional raw fields
+    skip = {"host", "hostname", "severity", "status", "ttf_hours", "time_to_failure",
+            "action", "recommendation", "reason", "anomaly_reason", "sensors", "metrics",
+            "trends", "trend_info"}
+    extras = {k: v for k, v in data.items() if k not in skip and v is not None}
+    if extras:
+        lines.append("📋 **Info Tambahan:**")
+        for k, v in extras.items():
+            lines.append(f"   • {k}: {v}")
+
+    return "\n".join(lines)
+
+# ── Tool 3: search_aiops_knowledge ───────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Cari informasi teknis dari knowledge base DC CBN BRIN Cibinong. "
+        "Cocok untuk: standar ASHRAE, SOP pendinginan, batas aman suhu/kelembaban, "
+        "metodologi degradasi baterai UPS, manual perangkat, dan referensi insinyur DC. "
+        "query harus dalam bahasa natural (bisa Indonesia atau Inggris)."
+    )
+)
+def search_aiops_knowledge(query: str) -> str:
+    # Embed query
+    embed_data = _http_post(EMBED_URL, {"model": EMBED_MODEL, "input": [query]})
+    if "error" in embed_data:
+        return f"❌ Gagal mengambil embedding: {embed_data['error']}"
+
+    try:
+        vector = embed_data["data"][0]["embedding"]
+    except (KeyError, IndexError) as e:
+        return f"❌ Format embedding tidak sesuai: {e}"
+
+    qdrant_key = _get_qdrant_key()
+    headers = {"api-key": qdrant_key} if qdrant_key else {}
+
+    search_payload = {
+        "vector": vector,
+        "limit": 4,
+        "with_payload": True,
+        "score_threshold": 0.5
+    }
+    result = _http_post(
+        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points/search",
+        search_payload,
+        headers
+    )
+
+    if "error" in result:
+        return f"❌ Gagal mencari di knowledge base: {result['error']}"
+
+    hits = result.get("result", [])
+    if not hits:
+        return f"ℹ️ Tidak ditemukan referensi teknis yang relevan untuk: '{query}'"
+
+    lines = [f"📚 **Referensi Teknis** — query: '{query}'", ""]
+    for i, hit in enumerate(hits, 1):
+        payload = hit.get("payload", {})
+        score   = round(hit.get("score", 0), 3)
+        title   = payload.get("title") or payload.get("source") or f"Dokumen {i}"
+        content = payload.get("content") or payload.get("text") or payload.get("chunk", "")
+
+        lines.append(f"**[{i}] {title}** (relevansi: {score})")
+        if content:
+            lines.append(f"   {content[:350].strip()}")
+            if len(content) > 350:
+                lines.append("   _(... baca selengkapnya di dokumen asli)_")
+        lines.append("")
+
+    return "\n".join(lines)
+
+# ── Tool 4: get_engine_status ─────────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Cek status kesehatan Chelon V2 Engine dan semua komponen infrastruktur AIOps DC. "
+        "Mencakup: status API engine, Qdrant vector DB, embedding service, jumlah perangkat dipantau, "
+        "waktu analisa terakhir, dan versi sistem. Gunakan untuk diagnosa sistem atau laporan harian."
+    )
+)
+def get_engine_status() -> str:
+    t0 = time.time()
+    # Check engine health
+    health = _http_get(f"{CHELON_API}/health")
+    engine_ok = "error" not in health
+    engine_ms = int((time.time() - t0) * 1000)
+
+    t1 = time.time()
+    # Check Qdrant
+    qdrant_key = _get_qdrant_key()
+    headers = {"api-key": qdrant_key} if qdrant_key else {}
+    qinfo = _http_get(f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}")
+    # modify headers doesn't work in _http_get directly - but that's ok, no key needed for status
+    qdrant_ok = "error" not in qinfo
+    q_points  = 0
+    if qdrant_ok:
+        try:
+            q_points = qinfo["result"]["points_count"]
+        except Exception:
+            pass
+    qdrant_ms = int((time.time() - t1) * 1000)
+
+    t2 = time.time()
+    # Check embeddings
+    embed_ok_flag = False
+    try:
+        embed_resp = _http_post(EMBED_URL, {"model": EMBED_MODEL, "input": ["health check"]})
+        embed_ok_flag = "error" not in embed_resp and "data" in embed_resp
+    except Exception:
+        pass
+    embed_ms = int((time.time() - t2) * 1000)
+
+    # Perangkat count
+    preds = _http_get(f"{CHELON_API}/predictions/all")
+    num_devices = 0
+    if "error" not in preds:
+        lst = preds if isinstance(preds, list) else preds.get("predictions", preds.get("results", []))
+        num_devices = len(lst)
+
+    s = lambda ok: "✅ OK" if ok else "❌ DOWN"
+    lines = [
+        "🖥️ **Chelon V2 AIOps — Status Sistem**",
+        "",
+        f"| Komponen          | Status       | Latensi |",
+        f"|-------------------|--------------|---------|",
+        f"| Chelon Engine API | {s(engine_ok):<12} | {engine_ms}ms  |",
+        f"| Qdrant Vector DB  | {s(qdrant_ok):<12} | {qdrant_ms}ms  |",
+        f"| Embedding Service | {s(embed_ok_flag):<12} | {embed_ms}ms  |",
+        "",
+        f"📦 Perangkat dipantau: **{num_devices}** host",
+        f"🧠 Knowledge base: **{q_points}** dokumen terindeks",
+        f"⏰ Histori analisa: 14 hari (rolling window)",
+        f"🔧 Versi MCP server: v2.2.0",
+    ]
+
+    all_ok = engine_ok and qdrant_ok and embed_ok_flag
+    lines.append("")
+    lines.append(f"{'🟢 Semua sistem berjalan normal.' if all_ok else '🔴 Ada komponen yang bermasalah, periksa log container.'}")
+
+    return "\n".join(lines)
+
+# ── Tool 5: get_correlation_analysis ─────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Lakukan analisa korelasi lintas-perangkat di Data Center CBN BRIN. "
+        "Mendeteksi pola berbahaya: misal PAC suhu tinggi + UPS load tinggi + server temp tinggi di zona sama. "
+        "Parameter zone: 'A', 'B', 'C', atau kosong untuk semua zona. "
+        "Cocok untuk pertanyaan 'apakah ada masalah tersembunyi', 'kondisi zona server', atau investigasi insiden."
+    )
+)
+def get_correlation_analysis(zone: Optional[str] = None) -> str:
+    # Fetch all predictions
+    data = _http_get(f"{CHELON_API}/predictions/all")
+    if "error" in data:
+        return f"❌ Gagal mengambil data untuk korelasi: {data['error']}"
+
+    all_preds = data if isinstance(data, list) else data.get("predictions", data.get("results", []))
+    if not all_preds:
+        return "ℹ️ Tidak ada data prediksi untuk dianalisa."
+
+    # Categorize by device type
+    pac_devices  = []
+    ups_devices  = []
+    net_devices  = []
+    srv_devices  = []
+    other        = []
+
+    def _sev_rank(r):
+        s = str(r.get("severity") or r.get("status", "normal")).lower()
+        return {"critical": 3, "warning": 2, "normal": 1}.get(s, 0)
+
+    for r in all_preds:
+        host = str(r.get("host") or r.get("hostname") or "").upper()
+        # Zone filter
+        if zone:
+            z = zone.upper()
+            if z not in host and z not in str(r.get("zone", "")):
+                continue
+        if "PAC" in host or r.get("device_type", "").lower() == "pac":
+            pac_devices.append(r)
+        elif "UPS" in host or r.get("device_type", "").lower() == "ups":
+            ups_devices.append(r)
+        elif any(x in host for x in ["SW", "SWITCH", "NET", "RTR", "ROUTER"]) or r.get("device_type", "").lower() in ("network", "switch"):
+            net_devices.append(r)
+        elif any(x in host for x in ["SRV", "SERVER", "HPC", "COMPUTE"]) or r.get("device_type", "").lower() == "server":
+            srv_devices.append(r)
+        else:
+            other.append(r)
+
+    # Compute correlation risk
+    pac_max  = max((r for r in pac_devices), key=_sev_rank, default=None)
+    ups_max  = max((r for r in ups_devices), key=_sev_rank, default=None)
+    net_max  = max((r for r in net_devices), key=_sev_rank, default=None)
+
+    pac_rank  = _sev_rank(pac_max)  if pac_max  else 0
+    ups_rank  = _sev_rank(ups_max)  if ups_max  else 0
+    net_rank  = _sev_rank(net_max)  if net_max  else 0
+
+    # Correlation scoring
+    corr_score = 0
+    warnings   = []
+
+    if pac_rank >= 2 and ups_rank >= 2:
+        corr_score += 3
+        warnings.append("🔴 **KORELASI TINGGI**: PAC warning + UPS warning bersamaan → risiko thermal cascade jika UPS overload dan pendingin tidak optimal")
+
+    if pac_rank >= 2 and net_rank >= 2:
+        corr_score += 2
+        warnings.append("🟡 **KORELASI SEDANG**: PAC warning + perangkat jaringan bermasalah → suhu tinggi bisa mempercepat degradasi switch/router")
+
+    if ups_rank >= 2 and net_rank >= 2:
+        corr_score += 2
+        warnings.append("🟡 **KORELASI SEDANG**: UPS warning + jaringan bermasalah → gangguan power bisa berdampak ke uptime jaringan")
+
+    if pac_rank >= 3 and ups_rank >= 3:
+        corr_score += 5
+        warnings.append("🚨 **KORELASI KRITIS**: PAC KRITIS + UPS KRITIS → potensi cascading failure! Eskalasi segera ke tim DC!")
+
+    # Build output
+    zone_label = f"Zona {zone.upper()}" if zone else "Semua Zona"
+    lines = [f"🔗 **Analisa Korelasi DC — {zone_label}**", ""]
+
+    # Summary table
+    lines += [
+        "| Kategori    | Jumlah | Status Terburuk |",
+        "|-------------|--------|-----------------|",
+        f"| PAC         | {len(pac_devices):>6} | {_severity_label(pac_max.get('severity','normal') if pac_max else 'normal')} |",
+        f"| UPS         | {len(ups_devices):>6} | {_severity_label(ups_max.get('severity','normal') if ups_max else 'normal')} |",
+        f"| Jaringan    | {len(net_devices):>6} | {_severity_label(net_max.get('severity','normal') if net_max else 'normal')} |",
+        f"| Server/HPC  | {len(srv_devices):>6} | — |",
+        f"| Lainnya     | {len(other):>6} | — |",
+        "",
+    ]
+
+    if warnings:
+        lines.append("⚠️ **Temuan Korelasi:**")
+        for w in warnings:
+            lines.append(f"   {w}")
+        lines.append("")
+
+    # Risk level
+    if corr_score == 0:
+        lines.append("✅ **Tidak ditemukan korelasi berbahaya.** Semua zona beroperasi independen dan normal.")
+    elif corr_score <= 2:
+        lines.append("🟡 **Risiko korelasi rendah-menengah.** Pantau perkembangan dalam 2–4 jam ke depan.")
+    elif corr_score <= 4:
+        lines.append("🟠 **Risiko korelasi menengah-tinggi.** Disarankan pengecekan fisik perangkat bermasalah sekarang.")
+    else:
+        lines.append("🔴 **RISIKO KORELASI TINGGI!** Segera koordinasikan dengan tim teknis — potensi cascading failure.")
+
+    # Top anomalies detail
+    all_sorted = sorted(all_preds, key=_sev_rank, reverse=True)[:5]
+    warn_devices = [r for r in all_sorted if _sev_rank(r) >= 2]
+    if warn_devices:
+        lines += ["", "📋 **Top Perangkat Bermasalah:**"]
+        for r in warn_devices:
+            h   = r.get("host") or r.get("hostname", "?")
+            sev = _severity_label(r.get("severity", "unknown"))
+            ttf = _fmt_ttf(r.get("ttf_hours"))
+            rsn = (r.get("reason") or "")[:80]
+            lines.append(f"   • **{h}** {sev} | TTF: {ttf} | {rsn}")
+
+    return "\n".join(lines)
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    app.run()

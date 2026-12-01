@@ -1,0 +1,950 @@
+#!/usr/bin/env python3
+"""
+Chelon DC AIOps - MCP Server v2.3.0
+Data Center CBN BRIN Cibinong
+Tools: get_all_predictions, get_host_detail, search_aiops_knowledge, get_engine_status,
+       get_correlation_analysis, get_thermal_correlation
+"""
+
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+import urllib.error
+from typing import Optional, List, Dict, Any, Tuple
+
+# MCP 2.0 API
+from mcp.server import MCPServer
+
+# ── Konfigurasi (semua lewat environment variable) ─────────────────────────────
+# Chelon V2 Engine: container chelon-engine ada di network `chelon_v2_default`,
+# sedangkan ods-hermes ada di `ods-network` — jadi nama container TIDAK resolvable.
+# Diakses lewat host (port 9105 ter-publish). Override via CHELON_API_URL bila perlu.
+CHELON_API = os.environ.get("CHELON_API_URL", "http://host.docker.internal:9105").rstrip("/")
+# Engine hanya menyediakan /health, /metrics, dan /api/predictions (bukan /predictions/all).
+CHELON_PREDICTIONS_PATH = os.environ.get("CHELON_PREDICTIONS_PATH", "/api/predictions")
+
+QDRANT_URL = os.environ.get("QDRANT_URL", "http://qdrant:6333").rstrip("/")
+QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "dc_aiops_knowledge")
+EMBED_URL = os.environ.get("EMBED_URL", "http://embeddings:80/v1/embeddings")
+EMBED_MODEL = os.environ.get("EMBED_MODEL", "BAAI/bge-base-en-v1.5")
+
+ZABBIX_URL = os.environ.get("ZABBIX_URL", "http://10.28.1.110/zabbix/api_jsonrpc.php")
+ZABBIX_USER = os.environ.get("ZABBIX_USER", "")
+ZABBIX_PASS = os.environ.get("ZABBIX_PASS", "")
+
+# Jendela & resolusi untuk analisa korelasi numerik (Pearson atas history Zabbix).
+CORRELATION_WINDOW_DAYS = int(os.environ.get("CORRELATION_WINDOW_DAYS", "14"))
+CORRELATION_BUCKET_SECONDS = int(os.environ.get("CORRELATION_BUCKET_SECONDS", "900"))
+CORRELATION_MAX_POINTS = int(os.environ.get("CORRELATION_MAX_POINTS", "20000"))
+CORRELATION_MIN_BUCKETS = int(os.environ.get("CORRELATION_MIN_BUCKETS", "12"))
+
+# ── Pemetaan area fisik (manual, dapat dioverride via CHELON_AREA_MAP = JSON) ───
+# Engine Chelon tidak menyediakan field zona/area, jadi area diturunkan dari nama host.
+# Format override: {"Nama Area": {"pac": ["ME_PAC1"], "network": ["SW-..."]}}
+DEFAULT_AREA_MAP: Dict[str, Dict[str, List[str]]] = {
+    "Ruang Server Utama (HPC DC)": {
+        "pac": ["ME_PAC1", "ME_PAC2", "ME_PAC3", "ME_PAC4"],
+        "ups": ["ME_UPS1", "ME_UPS2", "ME_UPS3"],
+        "network": [
+            "SW-DISTRI-HPE FF 5940 - RAK4",
+            "SW-Aruba-2930F-RAK5",
+            "SW-Juniper QFX5100- Rak7",
+            "SW-Edgecore AS4610-Rak5",
+        ],
+    },
+    "Core Network / NOC": {
+        "pac": [],
+        "ups": [],
+        "network": [
+            "SW-CORE-HPE FF 5940-UTP10G",
+            "SW-DISTRI-NOC-SG220",
+            "SW-EdgeCoreECS2100-NOC",
+            "SW-CORE-BDCOM-Kawasan",
+            "SW-CORE-DISTRI-MIKROTIK-CRS1",
+            "SW-CORE-DISTRI-MIKROTIK-CRS2",
+        ],
+    },
+    "Interkoneksi Serpong / Inderaja": {
+        "pac": [],
+        "ups": [],
+        "network": [
+            "RO-JKT-BRIN.LIPI.CIBINONG.1-CCR1072-CPE-01",
+            "RO-JKT-BRIN.GD.INDERAJA.CIBINONG.2.DC.HPC.CIBINONG-CCR2216-CPE-01",
+            "SW-BDCOM-inderaja-data",
+            "SW-BDCOM-inderaja-dataLt1",
+            "SW-BDCOM-InderajaCWS",
+        ],
+    },
+    "Gedung Biotek / Laboratorium": {
+        "pac": [],
+        "ups": [],
+        "network": [
+            "SW-BDCOM-BiotekLab1",
+            "SW-BDCOM-BiotekLab2",
+            "SW-BDCOM-BiotekAdmin",
+            "SW-BDCOM-BiotekPerpus",
+            "SW-BDCOM-BiologiTU",
+            "SW-BDCOM-BiomatAdm",
+            "SW-BDCOM-Genomik",
+            "SW-BDCOM-Ilab",
+        ],
+    },
+    "Gedung Kehati / Limnologi": {
+        "pac": [],
+        "ups": [],
+        "network": [
+            "SW-BDCOM-KehatiA",
+            "SW-BDCOM-KehatiB",
+            "SW-BDCOM-KehatiC",
+            "SW-BDCOM-LimnoC",
+            "SW-BDCOM-LimnoBTengah",
+        ],
+    },
+    "Gedung Operasional / Umum": {
+        "pac": [],
+        "ups": [],
+        "network": [
+            "SW-BDCOM-BNC",
+            "SW-BDCOM-ICC",
+            "SW-BDCOM-GD-Pengelola",
+            "SW-BDCOM-GedungA",
+            "SW-BDCOM-GHRiset",
+            "SW-BDCOM-Botani",
+            "SW-BDCOM-Zoologi",
+            "SW-BDCOM-Apche",
+            "SW-BDCOM-BSL3",
+            "SW-BDCOM-Teratai",
+            "SW-BDCOM-Ecopark",
+            "SW-BDCOM-InaCC",
+            "SW-BDCOM-Meatpro",
+            "SW-BDCOM-CSC-BRI",
+            "SW-BDCOM-Kelas-Baru",
+            "SW-BDCOM-Kelas-Lama",
+            "SW-BDCOM-Asrama-Lama",
+            "SW-BDCOM-Asrama-Baru",
+        ],
+    },
+}
+
+
+def _load_area_map() -> Dict[str, Dict[str, List[str]]]:
+    """Peta area dari CHELON_AREA_MAP (JSON) bila valid, jika tidak pakai DEFAULT_AREA_MAP."""
+    raw = os.environ.get("CHELON_AREA_MAP", "").strip()
+    if not raw:
+        return DEFAULT_AREA_MAP
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and parsed:
+            return parsed
+    except (ValueError, TypeError):
+        pass
+    return DEFAULT_AREA_MAP
+
+
+AREA_MAP = _load_area_map()
+
+app = MCPServer("chelon-dc-aiops")
+
+# ── Helper HTTP utils ──────────────────────────────────────────────────────────
+
+def _http_get(url: str, headers: Optional[dict] = None, timeout: int = 15) -> dict:
+    req = urllib.request.Request(url, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _http_post(url: str, data: dict, headers: Optional[dict] = None, timeout: int = 15) -> dict:
+    body = json.dumps(data).encode()
+    h = {"Content-Type": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(url, data=body, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def _get_qdrant_key() -> str:
+    """Kunci Qdrant: environment variable dulu, lalu file qdrant.key di sebelah skrip."""
+    key = os.environ.get("QDRANT_API_KEY", "").strip()
+    if key:
+        return key
+    key_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qdrant.key")
+    if os.path.exists(key_path):
+        try:
+            with open(key_path) as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+def _qdrant_headers() -> dict:
+    key = _get_qdrant_key()
+    return {"api-key": key} if key else {}
+
+
+def _severity_label(action: str) -> str:
+    """Engine Chelon memakai `action` (NORMAL/MAINTENANCE/CRITICAL), bukan `severity`."""
+    mapping = {
+        "critical": "🔴 KRITIS",
+        "maintenance": "🟡 PERLU PERAWATAN",
+        "normal": "🟢 NORMAL",
+        "unknown": "⚪ UNKNOWN",
+    }
+    return mapping.get(str(action).lower(), f"⚪ {action}")
+
+
+def _fmt_ttf(hours) -> str:
+    if hours is None:
+        return "N/A"
+    try:
+        h = float(hours)
+        if h >= 8760:
+            return "Aman (tidak ada tren degradasi)"
+        days = int(h // 24)
+        rem = int(h % 24)
+        if days > 0:
+            return f"~{days} hari {rem} jam"
+        return f"~{int(h)} jam"
+    except (TypeError, ValueError):
+        return str(hours)
+
+
+# ── Akses Chelon Engine ────────────────────────────────────────────────────────
+
+def _fetch_predictions() -> Tuple[Optional[List[dict]], Optional[str]]:
+    """Ambil seluruh record prediksi dari engine. Return (results, error_message)."""
+    data = _http_get(f"{CHELON_API}{CHELON_PREDICTIONS_PATH}", timeout=30)
+    if "error" in data:
+        return None, (
+            f"tidak dapat menghubungi Chelon Engine di {CHELON_API}{CHELON_PREDICTIONS_PATH} "
+            f"({data['error']})"
+        )
+    if isinstance(data, list):
+        return data, None
+    results = data.get("results") or data.get("predictions") or []
+    if not isinstance(results, list):
+        return None, "format respons engine tidak dikenali"
+    return results, None
+
+
+def _host_name(record: dict) -> str:
+    return str(record.get("host") or record.get("hostname") or record.get("name") or "?")
+
+
+def _find_host(records: List[dict], host_name: str) -> Optional[dict]:
+    """Cocokkan host: exact dulu, lalu case-insensitive, lalu substring."""
+    want = str(host_name).strip().lower()
+    for r in records:
+        if _host_name(r).lower() == want:
+            return r
+    for r in records:
+        if want and want in _host_name(r).lower():
+            return r
+    return None
+
+
+def _action_rank(record: dict) -> int:
+    a = str(record.get("action") or record.get("severity") or "normal").lower()
+    return {"critical": 3, "maintenance": 2, "normal": 1}.get(a, 0)
+
+
+# ── Akses Zabbix (untuk history / korelasi numerik) ────────────────────────────
+
+_zabbix_token: Optional[str] = None
+
+
+def _zabbix_login() -> Optional[str]:
+    global _zabbix_token
+    if _zabbix_token:
+        return _zabbix_token
+    if not ZABBIX_USER or not ZABBIX_PASS:
+        return None
+    res = _http_post(
+        ZABBIX_URL,
+        {"jsonrpc": "2.0", "method": "user.login",
+         "params": {"username": ZABBIX_USER, "password": ZABBIX_PASS}, "id": 1},
+        timeout=20,
+    )
+    token = res.get("result")
+    if isinstance(token, str) and token:
+        _zabbix_token = token
+        return token
+    return None
+
+
+def _zabbix_call(method: str, params: dict) -> dict:
+    token = _zabbix_login()
+    if not token:
+        return {"error": "kredensial Zabbix tidak tersedia (ZABBIX_USER / ZABBIX_PASS)"}
+    return _http_post(
+        ZABBIX_URL,
+        {"jsonrpc": "2.0", "method": method, "params": params, "auth": token, "id": 1},
+        timeout=45,
+    )
+
+
+def _zabbix_host_ids(host_names: List[str]) -> Dict[str, str]:
+    """{host_name: hostid} untuk host yang benar-benar ada di Zabbix."""
+    if not host_names:
+        return {}
+    res = _zabbix_call("host.get", {"output": ["hostid", "host"], "filter": {"host": host_names}})
+    out: Dict[str, str] = {}
+    for h in res.get("result", []) or []:
+        name = h.get("host")
+        if name:
+            out[str(name)] = str(h.get("hostid"))
+    return out
+
+
+def _zabbix_items(host_ids: List[str]) -> List[dict]:
+    if not host_ids:
+        return []
+    res = _zabbix_call(
+        "item.get",
+        {"output": ["itemid", "hostid", "key_", "name", "value_type", "units"],
+         "hostids": host_ids},
+    )
+    return res.get("result", []) or []
+
+
+def _pick_item(items: List[dict], hostid: str, candidate_keys: List[str],
+               name_hints: Optional[List[str]] = None) -> Optional[dict]:
+    """Pilih item untuk satu host: key_ persis dulu, lalu item yang namanya mengandung hint."""
+    mine = [i for i in items if str(i.get("hostid")) == str(hostid)]
+    for key in candidate_keys:
+        for i in mine:
+            if str(i.get("key_", "")).lower() == key.lower():
+                return i
+    for hint in (name_hints or []):
+        hl = hint.lower()
+        for i in mine:
+            if hl in str(i.get("name", "")).lower():
+                return i
+    return None
+
+
+def _zabbix_history(item: dict, since_ts: int) -> List[Tuple[int, float]]:
+    """Deret (clock, value) mentah untuk satu item. Item non-numerik dilewati."""
+    try:
+        vt = int(item.get("value_type", 0))
+    except (TypeError, ValueError):
+        return []
+    if vt not in (0, 3):  # 0=float, 3=unsigned int; teks/log tidak dipakai
+        return []
+    res = _zabbix_call(
+        "history.get",
+        {"output": "extend", "history": vt, "itemids": [str(item["itemid"])],
+         "time_from": since_ts, "sortfield": "clock", "sortorder": "ASC",
+         "limit": CORRELATION_MAX_POINTS},
+    )
+    series: List[Tuple[int, float]] = []
+    for row in res.get("result", []) or []:
+        try:
+            series.append((int(row["clock"]), float(row["value"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return series
+
+
+def _bucket_mean(series: List[Tuple[int, float]], width: int) -> Dict[int, float]:
+    """Rata-ratakan deret ke dalam bucket waktu `width` detik -> {bucket_index: mean}."""
+    acc: Dict[int, List[float]] = {}
+    for clock, value in series:
+        acc.setdefault(clock // width, []).append(value)
+    return {k: sum(v) / len(v) for k, v in acc.items()}
+
+
+def _pearson(xs: List[float], ys: List[float]) -> Optional[float]:
+    """Koefisien korelasi Pearson; None bila varians nol / data kurang."""
+    n = len(xs)
+    if n < 3 or n != len(ys):
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    den_x = sum((x - mx) ** 2 for x in xs)
+    den_y = sum((y - my) ** 2 for y in ys)
+    if den_x <= 0 or den_y <= 0:
+        return None
+    return num / math.sqrt(den_x * den_y)
+
+
+def _align(x: Dict[int, float], y: Dict[int, float]) -> Tuple[List[float], List[float]]:
+    keys = sorted(set(x) & set(y))
+    return [x[k] for k in keys], [y[k] for k in keys]
+
+
+def _strength_label(r: Optional[float]) -> str:
+    if r is None:
+        return "tidak dapat dihitung"
+    a = abs(r)
+    if a >= 0.7:
+        s = "KUAT"
+    elif a >= 0.4:
+        s = "SEDANG"
+    elif a >= 0.2:
+        s = "LEMAH"
+    else:
+        s = "TIDAK SIGNIFIKAN"
+    arah = "searah" if r >= 0 else "berlawanan arah"
+    return f"{s} ({arah})"
+
+
+# ── Tool 1: get_all_predictions ───────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Ambil prediksi dan status seluruh perangkat DC dari Chelon V2 Engine. "
+        "Gunakan device_type untuk filter ('pac', 'ups', 'network', 'server') "
+        "dan action_filter untuk filter berdasarkan urgensi ('normal', "
+        "'maintenance', 'critical'). "
+        "Jawaban berisi ringkasan kondisi tiap perangkat beserta estimasi TTF (Time-To-Failure)."
+    )
+)
+def get_all_predictions(
+    device_type: Optional[str] = None,
+    action_filter: Optional[str] = None
+) -> str:
+    results, err = _fetch_predictions()
+    if err:
+        return f"❌ Gagal mengambil prediksi dari Chelon Engine: {err}"
+    if not results:
+        return "ℹ️ Tidak ada data prediksi saat ini."
+
+    if device_type:
+        dt = device_type.lower()
+        results = [r for r in results if dt in str(r.get("type", "")).lower()
+                   or dt in _host_name(r).lower()]
+
+    if action_filter:
+        af = action_filter.lower()
+        results = [r for r in results if af in str(r.get("action", "")).lower()]
+
+    if not results:
+        return (f"ℹ️ Tidak ada perangkat yang cocok dengan filter: "
+                f"device_type={device_type}, action={action_filter}")
+
+    results = sorted(results, key=lambda r: (-_action_rank(r), r.get("health_score") or 100))
+
+    lines = [f"📊 **Prediksi Chelon V2** — {len(results)} perangkat", ""]
+    for r in results:
+        host = _host_name(r)
+        sev = _severity_label(r.get("action", "unknown"))
+        ttf = _fmt_ttf(r.get("ttf_hours"))
+        health = r.get("health_score")
+        lines.append(f"**{host}** {sev} | Health: {health}% | TTF: {ttf}")
+        if r.get("bottleneck"):
+            lines.append(f"  📈 Bottleneck: {r['bottleneck']}")
+        for reason in (r.get("reasons") or [])[:2]:
+            lines.append(f"  📌 {str(reason)[:140]}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+# ── Tool 2: get_host_detail ───────────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Ambil detail lengkap prediksi dan metrik terkini untuk satu perangkat DC tertentu. "
+        "host_name adalah nama host di Zabbix/Chelon (misal: 'ME_PAC1', 'ME_UPS1', 'CCR2216'). "
+        "Mencakup semua sensor aktif, anomali terdeteksi, tren, dan rekomendasi teknis."
+    )
+)
+def get_host_detail(host_name: str) -> str:
+    results, err = _fetch_predictions()
+    if err:
+        return f"❌ Gagal mengambil data dari Chelon Engine: {err}"
+
+    data = _find_host(results, host_name)
+    if not data:
+        return (f"ℹ️ Tidak ada data untuk host '{host_name}'. "
+                f"Pastikan nama host sesuai Zabbix (mis. ME_UPS1, ME_PAC2, SW-BDCOM-BNC).")
+
+    host = _host_name(data)
+    sev = _severity_label(data.get("action", "unknown"))
+    ttf = _fmt_ttf(data.get("ttf_hours"))
+
+    lines = [
+        f"🔍 **Detail Host: {host}**",
+        f"Tipe: {data.get('type', '?')} | Kategori: {data.get('category', '?')}",
+        f"Status: {sev}",
+        f"Health Score: {data.get('health_score')}% | TTF: {ttf}",
+        f"Confidence: {data.get('confidence', '?')} | Kualitas data: {data.get('quality', '?')}",
+        "",
+    ]
+
+    if data.get("bottleneck"):
+        lines += [f"📈 **Bottleneck:** {data['bottleneck']}", ""]
+
+    if data.get("ml_anomaly"):
+        lines += ["🤖 **Anomali ML (IsolationForest):** terdeteksi", ""]
+
+    reasons = data.get("reasons") or []
+    if reasons:
+        lines.append("📌 **Analisa / Root Cause:**")
+        for reason in reasons:
+            lines.append(f"   • {reason}")
+        lines.append("")
+
+    metrics = data.get("metrics") or {}
+    if metrics:
+        lines.append("📡 **Metrik Sensor Terkini:**")
+        for k, v in metrics.items():
+            if isinstance(v, (int, float)):
+                lines.append(f"   • {k}: {round(v, 2)}")
+            elif v is not None:
+                lines.append(f"   • {k}: {v}")
+        lines.append("")
+
+    problems = data.get("problem_list") or []
+    if problems:
+        lines.append(f"🚨 **Trigger Zabbix Aktif ({data.get('active_problems', len(problems))}):**")
+        for p in problems[:10]:
+            lines.append(f"   • {p}")
+        if len(problems) > 10:
+            lines.append(f"   _(+{len(problems) - 10} lainnya)_")
+        lines.append("")
+
+    return "\n".join(lines)
+
+# ── Tool 3: search_aiops_knowledge ───────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Cari informasi teknis dari knowledge base DC CBN BRIN Cibinong. "
+        "Cocok untuk: standar ASHRAE, SOP pendinginan, batas aman suhu/kelembaban, "
+        "metodologi degradasi baterai UPS, manual perangkat, dan referensi insinyur DC. "
+        "query harus dalam bahasa natural (bisa Indonesia atau Inggris)."
+    )
+)
+def search_aiops_knowledge(query: str) -> str:
+    embed_data = _http_post(EMBED_URL, {"model": EMBED_MODEL, "input": [query]}, timeout=30)
+    if "error" in embed_data:
+        return f"❌ Gagal mengambil embedding: {embed_data['error']}"
+
+    try:
+        vector = embed_data["data"][0]["embedding"]
+    except (KeyError, IndexError) as e:
+        return f"❌ Format embedding tidak sesuai: {e}"
+
+    result = _http_post(
+        f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}/points/search",
+        {"vector": vector, "limit": 4, "with_payload": True, "score_threshold": 0.5},
+        _qdrant_headers(),
+        timeout=20,
+    )
+
+    if "error" in result:
+        return f"❌ Gagal mencari di knowledge base: {result['error']}"
+
+    hits = result.get("result", [])
+    if not hits:
+        return f"ℹ️ Tidak ditemukan referensi teknis yang relevan untuk: '{query}'"
+
+    lines = [f"📚 **Referensi Teknis** — query: '{query}'", ""]
+    for i, hit in enumerate(hits, 1):
+        payload = hit.get("payload", {})
+        score = round(hit.get("score", 0), 3)
+        title = payload.get("section") or payload.get("source") or f"Dokumen {i}"
+        source = payload.get("source", "")
+        content = payload.get("text") or payload.get("content") or payload.get("chunk", "")
+
+        lines.append(f"**[{i}] {title}** (relevansi: {score})")
+        if source and source != title:
+            lines.append(f"   _sumber: {source}_")
+        if content:
+            lines.append(f"   {content[:350].strip()}")
+            if len(content) > 350:
+                lines.append("   _(... baca selengkapnya di dokumen asli)_")
+        lines.append("")
+
+    return "\n".join(lines)
+
+# ── Tool 4: get_engine_status ─────────────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Cek status kesehatan Chelon V2 Engine dan semua komponen infrastruktur AIOps DC. "
+        "Mencakup: status API engine, Qdrant vector DB, embedding service, jumlah perangkat dipantau, "
+        "waktu analisa terakhir, dan versi sistem. Gunakan untuk diagnosa sistem atau laporan harian."
+    )
+)
+def get_engine_status() -> str:
+    t0 = time.time()
+    health = _http_get(f"{CHELON_API}/health", timeout=10)
+    engine_ok = "error" not in health
+    engine_ms = int((time.time() - t0) * 1000)
+
+    t1 = time.time()
+    qinfo = _http_get(f"{QDRANT_URL}/collections/{QDRANT_COLLECTION}", _qdrant_headers(), timeout=10)
+    qdrant_ok = "error" not in qinfo
+    q_points = 0
+    if qdrant_ok:
+        try:
+            q_points = qinfo["result"]["points_count"]
+        except (KeyError, TypeError):
+            pass
+    qdrant_ms = int((time.time() - t1) * 1000)
+
+    t2 = time.time()
+    embed_ok_flag = False
+    try:
+        embed_resp = _http_post(EMBED_URL, {"model": EMBED_MODEL, "input": ["health check"]}, timeout=15)
+        embed_ok_flag = "error" not in embed_resp and "data" in embed_resp
+    except Exception:
+        pass
+    embed_ms = int((time.time() - t2) * 1000)
+
+    results, _err = _fetch_predictions()
+    num_devices = len(results) if results else 0
+
+    updated = health.get("updated_at", "?") if engine_ok else "?"
+    s = lambda ok: "✅ OK" if ok else "❌ DOWN"
+    lines = [
+        "🖥️ **Chelon V2 AIOps — Status Sistem**",
+        "",
+        "| Komponen          | Status       | Latensi |",
+        "|-------------------|--------------|---------|",
+        f"| Chelon Engine API | {s(engine_ok):<12} | {engine_ms}ms  |",
+        f"| Qdrant Vector DB  | {s(qdrant_ok):<12} | {qdrant_ms}ms  |",
+        f"| Embedding Service | {s(embed_ok_flag):<12} | {embed_ms}ms  |",
+        "",
+        f"📦 Perangkat dipantau: **{num_devices}** host",
+        f"🧠 Knowledge base: **{q_points}** dokumen terindeks",
+        f"🕒 Analisa terakhir: {updated}",
+        f"⏰ Histori analisa: 14 hari (rolling window)",
+        f"🔧 Versi MCP server: v2.3.0",
+    ]
+
+    if engine_ok:
+        for label, key in (("Zabbix push", "zabbix_pushed"),
+                           ("Pending cache", "zabbix_pending_cache"),
+                           ("Error terakhir", "last_error")):
+            if key in health:
+                lines.append(f"   • {label}: {health[key]}")
+
+    all_ok = engine_ok and qdrant_ok and embed_ok_flag
+    lines.append("")
+    lines.append("🟢 Semua sistem berjalan normal." if all_ok
+                 else "🔴 Ada komponen yang bermasalah, periksa log container.")
+    return "\n".join(lines)
+
+# ── Tool 5: get_correlation_analysis ─────────────────────────────────────────
+
+@app.tool(
+    description=(
+        "Lakukan analisa korelasi lintas-perangkat di Data Center CBN BRIN. "
+        "Mendeteksi pola berbahaya: misal PAC bermasalah bersamaan dengan UPS atau jaringan bermasalah. "
+        "Parameter zone: kata kunci area/host (misal 'Ruang Server', 'Biotek', 'RAK4'), "
+        "atau kosong untuk semua area. "
+        "Cocok untuk pertanyaan 'apakah ada masalah tersembunyi', 'kondisi zona server', "
+        "atau investigasi insiden."
+    )
+)
+def get_correlation_analysis(zone: Optional[str] = None) -> str:
+    all_preds, err = _fetch_predictions()
+    if err:
+        return f"❌ Gagal mengambil data untuk korelasi: {err}"
+    if not all_preds:
+        return "ℹ️ Tidak ada data prediksi untuk dianalisa."
+
+    pac_devices, ups_devices, net_devices, srv_devices, other = [], [], [], [], []
+
+    for r in all_preds:
+        host = _host_name(r).upper()
+        if zone:
+            z = zone.upper()
+            if z not in host and z not in str(r.get("category", "")).upper():
+                continue
+        dtype = str(r.get("type", "")).lower()
+        if dtype == "pac" or "PAC" in host:
+            pac_devices.append(r)
+        elif dtype == "ups" or "UPS" in host:
+            ups_devices.append(r)
+        elif dtype == "network":
+            net_devices.append(r)
+        elif dtype == "server":
+            srv_devices.append(r)
+        else:
+            other.append(r)
+
+    pac_max = max(pac_devices, key=_action_rank, default=None)
+    ups_max = max(ups_devices, key=_action_rank, default=None)
+    net_max = max(net_devices, key=_action_rank, default=None)
+
+    pac_rank = _action_rank(pac_max) if pac_max else 0
+    ups_rank = _action_rank(ups_max) if ups_max else 0
+    net_rank = _action_rank(net_max) if net_max else 0
+
+    corr_score = 0
+    warnings = []
+
+    if pac_rank >= 2 and ups_rank >= 2:
+        corr_score += 3
+        warnings.append("🔴 **KORELASI TINGGI**: PAC + UPS bermasalah bersamaan → "
+                        "risiko thermal cascade bila UPS overload dan pendinginan tidak optimal")
+    if pac_rank >= 2 and net_rank >= 2:
+        corr_score += 2
+        warnings.append("🟡 **KORELASI SEDANG**: PAC + perangkat jaringan bermasalah → "
+                        "suhu tinggi bisa mempercepat degradasi switch/router")
+    if ups_rank >= 2 and net_rank >= 2:
+        corr_score += 2
+        warnings.append("🟡 **KORELASI SEDANG**: UPS + jaringan bermasalah → "
+                        "gangguan power bisa berdampak ke uptime jaringan")
+    if pac_rank >= 3 and ups_rank >= 3:
+        corr_score += 5
+        warnings.append("🚨 **KORELASI KRITIS**: PAC KRITIS + UPS KRITIS → "
+                        "potensi cascading failure! Eskalasi segera ke tim DC!")
+
+    zone_label = f"filter '{zone}'" if zone else "Semua Area"
+    lines = [f"🔗 **Analisa Korelasi DC — {zone_label}**", ""]
+
+    def worst(rec):
+        return _severity_label(rec.get("action", "normal")) if rec else "—"
+
+    lines += [
+        "| Kategori    | Jumlah | Status Terburuk |",
+        "|-------------|--------|-----------------|",
+        f"| PAC         | {len(pac_devices):>6} | {worst(pac_max)} |",
+        f"| UPS         | {len(ups_devices):>6} | {worst(ups_max)} |",
+        f"| Jaringan    | {len(net_devices):>6} | {worst(net_max)} |",
+        f"| Server/HPC  | {len(srv_devices):>6} | — |",
+        f"| Lainnya     | {len(other):>6} | — |",
+        "",
+    ]
+
+    if warnings:
+        lines.append("⚠️ **Temuan Korelasi:**")
+        for w in warnings:
+            lines.append(f"   {w}")
+        lines.append("")
+
+    if corr_score == 0:
+        lines.append("✅ **Tidak ditemukan korelasi berbahaya.** "
+                     "Fasilitas kritis beroperasi independen dan normal.")
+    elif corr_score <= 2:
+        lines.append("🟡 **Risiko korelasi rendah-menengah.** Pantau 2–4 jam ke depan.")
+    elif corr_score <= 4:
+        lines.append("🟠 **Risiko korelasi menengah-tinggi.** "
+                     "Disarankan pengecekan fisik perangkat bermasalah sekarang.")
+    else:
+        lines.append("🔴 **RISIKO KORELASI TINGGI!** Segera koordinasikan dengan tim teknis — "
+                     "potensi cascading failure.")
+
+    warn_devices = sorted([r for r in all_preds if _action_rank(r) >= 2],
+                          key=lambda r: (r.get("health_score") or 100))[:5]
+    if warn_devices:
+        lines += ["", "📋 **Perangkat Bermasalah (Health terendah):**"]
+        for r in warn_devices:
+            lines.append(
+                f"   • **{_host_name(r)}** {_severity_label(r.get('action', 'unknown'))} "
+                f"| Health: {r.get('health_score')}% | TTF: {_fmt_ttf(r.get('ttf_hours'))}"
+            )
+
+    return "\n".join(lines)
+
+# ── Tool 6: get_thermal_correlation (BARU) ───────────────────────────────────
+
+# Kandidat key_ item Zabbix per metrik (dicoba berurutan).
+_ITEM_KEYS = {
+    "ups_load": ["output.load", "ups.output.load"],
+    "ups_batt_temp": ["battery.temp", "ups.battery.temp"],
+    "pac_return_temp": ["return.temp.c", "aiops.return.temp.c"],
+    "pac_supply_temp": ["supply.temp.c", "aiops.supply.temp.c"],
+    "pac_humidity": ["return.humidity.rh", "aiops.return.humidity.rh"],
+    "net_cpu_temp": ["cpu.temp.c", "system.cpu.temp"],
+}
+_ITEM_NAME_HINTS = {
+    "ups_load": ["Output load"],
+    "ups_batt_temp": ["Battery temperature", "battery.temp"],
+    "pac_return_temp": ["Return Temperature"],
+    "pac_supply_temp": ["Supply Temperature"],
+    "pac_humidity": ["Return Humidity"],
+    "net_cpu_temp": ["Temperature"],
+}
+
+
+def _load_series(metric: str, host: str, items: List[dict],
+                 host_ids: Dict[str, str], since_ts: int) -> List[Tuple[int, float]]:
+    """Ambil history Zabbix untuk satu metrik pada satu host ([] bila item tidak ada)."""
+    hostid = host_ids.get(host)
+    if not hostid:
+        return []
+    item = _pick_item(items, hostid, _ITEM_KEYS[metric], _ITEM_NAME_HINTS[metric])
+    if not item:
+        return []
+    return _zabbix_history(item, since_ts)
+
+
+@app.tool(
+    description=(
+        "Analisa korelasi numerik (Pearson) antara kondisi termal dan beban listrik di DC CBN, "
+        "dihitung dari history Zabbix 14 hari. "
+        "Menjawab dua pola: (1) suhu ruangan (return air PAC) vs beban output UPS, "
+        "(2) suhu CPU perangkat jaringan vs suhu PAC di area fisik yang sama. "
+        "Gunakan untuk pertanyaan seperti 'apakah suhu ruangan naik karena beban UPS?', "
+        "'apakah switch di rak 4 kepanasan karena PAC?', atau 'ada korelasi thermal-listrik?'. "
+        "Parameter area: nama area (mis. 'Ruang Server Utama', 'Biotek') atau kosong untuk semua."
+    )
+)
+def get_thermal_correlation(area: Optional[str] = None) -> str:
+    since_ts = int(time.time()) - CORRELATION_WINDOW_DAYS * 86400
+
+    # 1) Kumpulkan host yang relevan dari peta area
+    areas = AREA_MAP
+    if area:
+        want = area.strip().lower()
+        areas = {k: v for k, v in AREA_MAP.items() if want in k.lower()}
+        if not areas:
+            return (f"ℹ️ Area '{area}' tidak ada di peta area. "
+                    f"Area tersedia: {', '.join(AREA_MAP.keys())}")
+
+    pac_hosts, ups_hosts, net_hosts = [], [], []
+    for cfg in areas.values():
+        pac_hosts += [h for h in cfg.get("pac", []) if h not in pac_hosts]
+        ups_hosts += [h for h in cfg.get("ups", []) if h not in ups_hosts]
+        net_hosts += [h for h in cfg.get("network", []) if h not in net_hosts]
+
+    if not _zabbix_login():
+        return ("❌ Tidak dapat login ke Zabbix — korelasi numerik butuh akses history. "
+                "Periksa ZABBIX_USER / ZABBIX_PASS pada konfigurasi MCP.")
+
+    # 2) Resolusi hostid + item sekali saja (hemat API call)
+    all_hosts = pac_hosts + ups_hosts + net_hosts
+    host_ids = _zabbix_host_ids(all_hosts)
+    if not host_ids:
+        return "❌ Tidak ada host dari peta area yang ditemukan di Zabbix."
+    items = _zabbix_items(list(host_ids.values()))
+
+    w = CORRELATION_BUCKET_SECONDS
+    lines = [
+        f"🌡️ **Korelasi Termal–Listrik DC CBN** (Pearson, {CORRELATION_WINDOW_DAYS} hari, "
+        f"bucket {w // 60} menit)",
+        "",
+    ]
+    lines.append(f"Area: **{area}**" if area else f"Area: **semua** ({len(areas)} area)")
+    lines.append("")
+
+    findings: List[str] = []
+    missing: List[str] = []
+
+    # 3a) Suhu ruangan (return air PAC) vs beban output UPS
+    lines.append("**1️⃣ Suhu ruangan (return air PAC) vs beban UPS**")
+    pair_rows = []
+    for pac in pac_hosts:
+        pac_series = _load_series("pac_return_temp", pac, items, host_ids, since_ts)
+        if not pac_series:
+            missing.append(f"{pac} (return temp)")
+            continue
+        pac_b = _bucket_mean(pac_series, w)
+        for ups in ups_hosts:
+            ups_series = _load_series("ups_load", ups, items, host_ids, since_ts)
+            if not ups_series:
+                missing.append(f"{ups} (output load)")
+                continue
+            xs, ys = _align(_bucket_mean(ups_series, w), pac_b)
+            if len(xs) < CORRELATION_MIN_BUCKETS:
+                missing.append(f"{pac} × {ups} (data < {CORRELATION_MIN_BUCKETS} bucket)")
+                continue
+            pair_rows.append((pac, ups, _pearson(xs, ys), len(xs)))
+
+    if pair_rows:
+        lines += ["| PAC (suhu) | UPS (beban) | r | Kekuatan | n |", "|---|---|---|---|---|"]
+        for pac, ups, r, n in pair_rows:
+            rs = "n/a" if r is None else f"{r:+.3f}"
+            lines.append(f"| {pac} | {ups} | {rs} | {_strength_label(r)} | {n} |")
+        lines.append("")
+        strong = [p for p in pair_rows if p[2] is not None and p[2] >= 0.7]
+        if strong:
+            for pac, ups, r, _n in strong:
+                findings.append(
+                    f"🔴 **{pac} ↔ {ups}**: r={r:+.3f} — kenaikan beban UPS diikuti kenaikan "
+                    f"suhu ruangan. Beban listrik kemungkinan kontributor panas; "
+                    f"cek kapasitas pendinginan vs beban saat ini."
+                )
+        else:
+            lines.append("✅ Tidak ada pasangan PAC–UPS dengan korelasi kuat (r ≥ 0.7). "
+                         "Suhu ruangan saat ini tidak terikat pada fluktuasi beban UPS.")
+            lines.append("")
+    else:
+        lines.append("_(data tidak cukup untuk pasangan PAC–UPS)_")
+        lines.append("")
+
+    # 3b) Suhu CPU perangkat jaringan vs PAC di area yang sama
+    lines.append("**2️⃣ Suhu perangkat jaringan vs PAC di area yang sama**")
+    net_rows = []
+    for cfg_name, cfg in areas.items():
+        a_pacs = cfg.get("pac", [])
+        for net in cfg.get("network", []):
+            net_series = _load_series("net_cpu_temp", net, items, host_ids, since_ts)
+            if not net_series:
+                continue
+            net_b = _bucket_mean(net_series, w)
+            for pac in a_pacs:
+                pac_series = _load_series("pac_return_temp", pac, items, host_ids, since_ts)
+                if not pac_series:
+                    continue
+                xs, ys = _align(_bucket_mean(pac_series, w), net_b)
+                if len(xs) < CORRELATION_MIN_BUCKETS:
+                    continue
+                net_rows.append((cfg_name, net, pac, _pearson(xs, ys), len(xs)))
+
+    if net_rows:
+        lines += ["| Area | Perangkat jaringan | PAC acuan | r | Kekuatan | n |",
+                  "|---|---|---|---|---|---|"]
+        for aname, net, pac, r, n in sorted(net_rows, key=lambda x: -(x[3] if x[3] is not None else -1))[:12]:
+            rs = "n/a" if r is None else f"{r:+.3f}"
+            lines.append(f"| {aname} | {net} | {pac} | {rs} | {_strength_label(r)} | {n} |")
+        lines.append("")
+        hot = [x for x in net_rows if x[3] is not None and x[3] >= 0.7]
+        if hot:
+            for aname, net, pac, r, _n in hot[:5]:
+                findings.append(
+                    f"🔴 **{net}** ({aname}): r={r:+.3f} terhadap {pac} — suhu perangkat "
+                    f"bergerak seiring suhu PAC. Indikasi pendinginan area kurang efektif; "
+                    f"cek aliran udara rak dan setpoint PAC."
+                )
+        else:
+            lines.append("✅ Tidak ada perangkat jaringan dengan korelasi kuat terhadap PAC "
+                         "di areanya (r ≥ 0.7).")
+            lines.append("")
+    else:
+        lines.append("_(data tidak cukup: hanya sebagian kecil perangkat jaringan punya sensor suhu)_")
+        lines.append("")
+
+    # 4) Ringkasan tindakan
+    lines.append("**📋 Ringkasan**")
+    if findings:
+        for f in findings:
+            lines.append(f"   {f}")
+    else:
+        lines.append("   🟢 Tidak ada indikasi kopling termal–listrik yang perlu ditindaklanjuti "
+                     "pada jendela analisa ini.")
+
+    if missing:
+        lines += ["",
+                  f"⚠️ {len(missing)} pasangan dilewati karena data tidak tersedia "
+                  f"(sensor tidak ada atau riwayat terlalu pendek).",
+                  f"   Contoh: {', '.join(missing[:5])}"]
+
+    lines += [
+        "",
+        "ℹ️ Catatan: korelasi bukan sebab-akibat. |r| ≥ 0.7 dianggap kuat; "
+        "nilai rendah berarti kedua metrik bergerak independen pada jendela ini.",
+    ]
+    return "\n".join(lines)
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    app.run()

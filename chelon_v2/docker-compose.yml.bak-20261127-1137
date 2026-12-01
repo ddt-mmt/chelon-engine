@@ -1,0 +1,28 @@
+services:
+  chelon-engine:
+    build: .
+    image: chelon-v2:latest
+    container_name: chelon-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python3", "chelon_exporter.py"]
+    ports:
+      - "9105:9105"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9105/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  chelon-bot:
+    build: .
+    image: chelon-v2:latest
+    container_name: chelon-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python3", "chelon_bot.py"]
+    depends_on:
+      - chelon-engine

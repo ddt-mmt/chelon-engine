@@ -1,0 +1,73 @@
+# DC AIOps Chelon V2 Skill & MCP Server
+
+Dokumentasi integrasi kecerdasan AIOps **Chelon V2** untuk **ODS Hermes** di Data Center CBN (HPC Data Center BRIN Cibinong).
+
+---
+
+## 1. Ringkasan Sistem
+Skill ini memberikan kapabilitas diagnostik, pemantauan real-time, prediksi sisa masa pakai (Time-to-Failure / TTF), dan deteksi anomali *Machine Learning* untuk seluruh infrastruktur Data Center CBN (3 UPS, 4 PAC, dan 55+ perangkat jaringan).
+
+- **Chelon V2 Engine:** Berjalan pada container `chelon-engine` (`http://10.28.1.100:9105`).
+- **Telemetry Source:** Zabbix 7.0.23 Server (`http://10.28.1.110`).
+- **Vector DB / Knowledge Base:** Qdrant (`dc_aiops_knowledge`, 110 points) via model embedding `BAAI/bge-base-en-v1.5`.
+- **MCP Server:** `/opt/data/aiops_kb/mcp_chelon_server.py` yang terhubung langsung ke Hermes Agent.
+
+---
+
+## 2. Struktur File
+```text
+~/ods/data/
+├── hermes/
+│   ├── config.yaml                              # Konfigurasi mcp_servers.chelon-dc-aiops
+│   ├── skills/
+│   │   └── devops/
+│   │       └── dc-aiops-chelon/
+│   │           ├── SKILL.md                     # Definisi skill, persona & panduan prompt
+│   │           └── README.md                    # Dokumentasi ini
+│   └── SOUL.md                                  # Konteks persona AIOps Hermes
+└── aiops_kb/
+    ├── mcp_chelon_server.py                     # MCP stdio server (FastMCP / MCPServer)
+    ├── CHELON_V2_ARCHITECTURE_AND_THRESHOLDS.md # Dokumentasi threshold sensor & arsitektur
+    ├── DATA_CENTER_STANDARDS_AND_FDD_REFERENCES.md # Referensi ASHRAE, IEEE, NASA PCoE
+    └── ingest_to_qdrant.py                      # Skrip ingest dokumen ke Qdrant
+```
+
+---
+
+## 3. Daftar Tools MCP (`chelon-dc-aiops`)
+
+| Tool Name | Deskripsi | Argumen |
+|---|---|---|
+| `get_all_predictions` | Mengambil status prediksi 64 host (Health Score, TTF, Action Code, ML Anomaly). Diurutkan dari yang paling kritis. | *(tanpa argumen)* |
+| `get_host_detail` | Detail komprehensif satu host (metrik telemetri, breakdown root cause, status action, status anomali). | `host_name` (string) |
+| `search_aiops_knowledge` | Semantic search ke knowledge base (standar ASHRAE TC 9.9, IEEE 1188, degradasi baterai, FDD). | `query` (string) |
+
+---
+
+## 4. Contoh Pertanyaan Pengguna
+- *"Bagaimana kondisi DC Cibinong saat ini?"*
+- *"Cek kondisi baterai dan beban pada ME_UPS1"*
+- *"Apakah ada PAC yang suhunya mendekati ambang batas kritis?"*
+- *"Berapa estimasi TTF untuk switch di lab biotek?"*
+- *"Apa standar rekomendasi ASHRAE untuk temperatur return air PAC?"*
+
+---
+
+## 5. Pemeliharaan & Troubleshooting
+
+### Cek Status MCP Server di Hermes
+```bash
+docker exec ods-hermes hermes mcp list
+docker exec ods-hermes hermes mcp test chelon-dc-aiops
+```
+
+### Cek Status Skill di Hermes
+```bash
+docker exec ods-hermes hermes skills list | grep chelon
+```
+
+### Cek Chelon Engine API
+```bash
+curl -s http://10.28.1.100:9105/health
+curl -s http://10.28.1.100:9105/api/predictions | head -n 30
+```

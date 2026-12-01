@@ -1,0 +1,59 @@
+services:
+  chelon-engine:
+    build: .
+    image: chelon-v2:latest
+    container_name: chelon-engine
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python3", "chelon_exporter.py"]
+    ports:
+      - "9105:9105"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9105/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    # Host hanya punya 7.6GB RAM (swap sudah terpakai 6.1GB/7.9GB), dan
+    # container ini sebelumnya TANPA limit sama sekali — artinya ia boleh
+    # tumbuh sampai menghabiskan sisa RAM dan memicu OOM-killer yang akan
+    # membunuh container LAIN (persis yang terjadi pada ods-perplexica).
+    # 512M cukup lapang: pemakaian nyata saat ini ~120MB.
+    mem_limit: 512m
+    memswap_limit: 768m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # chelon-bot: JANGAN dijalankan bersama Hermes.
+  #
+  # Bot ini dan Hermes memakai TELEGRAM_TOKEN yang SAMA (dccibibgr_bot), dan
+  # chelon_bot.py memanggil getUpdates (long-polling) di TelegramClient.get_updates().
+  # Telegram hanya mengizinkan SATU long-poll per token — dua pemanggil
+  # getUpdates menghasilkan HTTP 409 Conflict dan Hermes berhenti menerima pesan.
+  #
+  # Karena itu service ini:
+  #   * restart: "no"          -> tidak hidup sendiri setelah reboot/crash
+  #   * profiles: [legacy-bot] -> `docker compose up -d` TIDAK menyertakannya
+  #
+  # Sebelumnya `restart: unless-stopped` + tanpa profile berarti setiap
+  # `docker compose up -d` di direktori ini akan menghidupkan kembali bot dan
+  # merusak polling Hermes. Jalankan manual hanya bila Hermes dimatikan:
+  #   docker compose --profile legacy-bot up -d chelon-bot
+  # ---------------------------------------------------------------------------
+  chelon-bot:
+    build: .
+    image: chelon-v2:latest
+    container_name: chelon-bot
+    restart: "no"
+    profiles:
+      - legacy-bot
+    env_file:
+      - .env
+    command: ["python3", "chelon_bot.py"]
+    depends_on:
+      - chelon-engine
