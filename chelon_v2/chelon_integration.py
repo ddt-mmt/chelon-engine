@@ -568,6 +568,29 @@ def _action_to_int(action_str):
     return 0
 
 
+def _format_root_cause_summary(r):
+    """Format Chelon root cause into a concise concluding sentence (max 250 chars)."""
+    action_code = _action_to_int(r.get("action"))
+    is_anomaly = bool(r.get("ml_anomaly"))
+    reasons = [str(x).strip() for x in r.get("reasons", []) if str(x).strip()]
+
+    if action_code == 2:
+        prefix = "Kritis"
+        fallback = "Segera lakukan pengecekan perangkat."
+    elif action_code == 1:
+        prefix = "Perlu Perhatian"
+        fallback = "Jadwalkan maintenance perangkat."
+    elif is_anomaly:
+        prefix = "Anomali Terdeteksi"
+        fallback = "Perilaku metrik tidak biasa."
+    else:
+        prefix = "Normal"
+        fallback = "Kondisi perangkat stabil, tidak ada kendala."
+
+    detail = "; ".join(reasons) if reasons else fallback
+    return f"{prefix} — {detail}"[:250]
+
+
 def push_predictions_to_zabbix(zapi, results):
     """
     Ensure Chelon Zabbix Trapper items exist on each host and push predictions via Zabbix 7.0 history.push.
@@ -620,7 +643,7 @@ def push_predictions_to_zabbix(zapi, results):
             "chelon.ttf.hours": str(r["ttf_hours"]),
             "chelon.action.status": str(_action_to_int(r["action"])),
             "chelon.ml.anomaly": "1" if r.get("ml_anomaly") else "0",
-            "chelon.root.cause": "; ".join(r.get("reasons", []))[:250],
+            "chelon.root.cause": _format_root_cause_summary(r),
         }
         for key, val in vals.items():
             iid = item_map.get((hid, key))
